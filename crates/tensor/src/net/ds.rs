@@ -48,8 +48,20 @@ impl Tensor {
     }
 
     pub fn randn(shape: &[usize]) -> Self{
-        let mut data: Vec<f32> = vec![0.; Self::numel_of(&shape)];
-        data.fill_with(|| rand::random());
+        // Standard normal N(0, 1) via Box–Muller: two uniforms -> two normals.
+        let n = Self::numel_of(&shape);
+        let mut data: Vec<f32> = Vec::with_capacity(n);
+        while data.len() < n {
+            // 1 - u maps [0,1) to (0,1], so ln never sees 0.
+            let u1: f32 = 1.0 - rand::random::<f32>();
+            let u2: f32 = rand::random::<f32>();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f32::consts::PI * u2;
+            data.push(r * theta.cos());
+            if data.len() < n {
+                data.push(r * theta.sin());
+            }
+        }
 
         Self::new(data, shape.to_vec())
 
@@ -119,7 +131,6 @@ impl Tensor{
         }
         self.data[p]
     }
-    
     fn numel_of(shape: &[usize]) -> usize{
         shape.iter().product()
     }
@@ -325,13 +336,25 @@ impl Tensor{
 
 
 impl PartialEq for Tensor{
+    /// Logical equality: same shape and same elements in row-major order,
+    /// regardless of memory layout (views compare equal to their copies).
     fn eq(&self, other: &Tensor) -> bool{
-        if self.data == other.data && self.shape == other.shape 
-         && self.strides == other.strides && self.offset == other.offset{
-            true
-        }else{
-            false
+        if self.shape != other.shape {
+            return false;
         }
+        // Same buffer, same view: skip the element walk.
+        if Rc::ptr_eq(&self.data, &other.data)
+            && self.offset == other.offset
+            && self.strides == other.strides
+        {
+            return true;
+        }
+        if self.is_contiguous() && other.is_contiguous() {
+            let n = self.numel();
+            return self.data[self.offset..self.offset + n]
+                == other.data[other.offset..other.offset + n];
+        }
+        self.to_vec() == other.to_vec()
     }
 
 }
