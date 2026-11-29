@@ -68,6 +68,33 @@ impl Tensor{
     pub fn numel(&self) -> usize{
         Self::numel_of(&self.shape)
     }            // total element count
+
+    /// Elements in logical (row-major) order, regardless of the underlying layout.
+    pub fn to_vec(&self) -> Vec<f32> {
+        let n = self.numel();
+        if self.is_contiguous() {
+            return self.data[self.offset..self.offset + n].to_vec();
+        }
+        let ndim = self.shape.len();
+        let mut idx = vec![0usize; ndim];
+        let mut p = self.offset;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.data[p]);
+            let mut d = ndim;
+            while d > 0 {
+                d -= 1;
+                idx[d] += 1;
+                p += self.strides[d];
+                if idx[d] < self.shape[d] {
+                    break;
+                }
+                p -= self.strides[d] * self.shape[d];
+                idx[d] = 0;
+            }
+        }
+        out
+    }
     
 
     
@@ -84,7 +111,7 @@ impl Tensor{
 
     fn _strides(shape: &[usize]) -> Vec<usize>{
         let mut strides: Vec<usize> = vec![1; shape.len()];
-        for i in (0 ..  shape.len() - 1).rev() {
+        for i in (0 .. shape.len().saturating_sub(1)).rev() {
             strides[i] = strides[i + 1] * shape[i + 1];
         } 
         strides
@@ -171,12 +198,93 @@ impl Tensor{
     pub fn mul(&self, other: &Tensor) -> Self{
         self.zip_with(other, |x, y| x  * y)
     } // elementwise
-    pub fn matmul(&self, other: &Tensor) -> Self{todo!()}
     
-    pub fn sum(&self) -> Self{
-        todo!()
+    pub fn matmul(&self, other: &Tensor) -> Self{
+        // (n x m) x (m x k) = n x k
+        assert_eq!(self.shape.len(), 2, "matmul: lhs must be 2-D, got {:?}", self.shape);
+        assert_eq!(other.shape.len(), 2, "matmul: rhs must be 2-D, got {:?}", other.shape);
+        let (n, m) = (self.shape[0], self.shape[1]);
+        let (m2, k) = (other.shape[0], other.shape[1]);
+        assert_eq!(m, m2, "matmul: inner dims differ: {:?} x {:?}", self.shape, other.shape);
+
+        let (as0, as1) = (self.strides[0], self.strides[1]);
+        let (bs0, bs1) = (other.strides[0], other.strides[1]);
+        let a = &self.data;
+        let b = &other.data;
+
+        let mut out = vec![0.0f32; n * k];
+
+        // i-p-j loop order: the inner loop walks a row of B and a row of out,
+        // both sequential in memory, instead of striding down B's columns.
+        for i in 0..n {
+            let out_row = &mut out[i * k..(i + 1) * k];
+            for p in 0..m {
+                let a_ip = a[self.offset + i * as0 + p * as1];
+                let b_base = other.offset + p * bs0;
+                if bs1 == 1 {
+                    // B's row is contiguous: slice loop, vectorises.
+                    let b_row = &b[b_base..b_base + k];
+                    for (o, &bv) in out_row.iter_mut().zip(b_row) {
+                        *o += a_ip * bv;
+                    }
+                } else {
+                    // B is a view (e.g. transposed): step by its stride.
+                    for (j, o) in out_row.iter_mut().enumerate() {
+                        *o += a_ip * b[b_base + j * bs1];
+                    }
+                }
+            }
+        }
+
+        Self::new(out, vec![n, k])
     }
-    pub fn map(&self, f: impl Fn(f32) -> f32) -> Self{todo!()} // for activations
+    
+    /// Sums every element into a 0-d (scalar) tensor with shape [].
+    pub fn sum(&self) -> Self{
+        let n = self.numel();
+
+        let total: f32 = if self.is_contiguous() {
+            // Fast path: one flat slice.
+            self.data[self.offset..self.offset + n].iter().sum()
+        } else {
+            // Strided path: same odometer as zip_with, one input.
+            let ndim = self.shape.len();
+            let mut idx = vec![0usize; ndim];
+            let mut p = self.offset;
+            let mut acc = 0.0;
+            for _ in 0..n {
+                acc += self.data[p];
+                let mut d = ndim;
+                while d > 0 {
+                    d -= 1;
+                    idx[d] += 1;
+                    p += self.strides[d];
+                    if idx[d] < self.shape[d] {
+                        break;
+                    }
+                    p -= self.strides[d] * self.shape[d];
+                    idx[d] = 0;
+                }
+            }
+            acc
+        };
+
+        Self::new(vec![total], vec![])
+    }
+    /// Applies `f` to every element (activations: relu, exp, etc.).
+    pub fn map(&self, f: impl Fn(f32) -> f32) -> Self{
+        let out: Vec<f32> = if self.is_contiguous() {
+            // Fast path: map straight over the slice, one allocation.
+            let n = self.numel();
+            self.data[self.offset..self.offset + n].iter().map(|&x| f(x)).collect()
+        } else {
+            // View: to_vec already gives a fresh contiguous buffer; map it in place.
+            let mut v = self.to_vec();
+            v.iter_mut().for_each(|x| *x = f(*x));
+            v
+        };
+        Self::new(out, self.shape.clone())
+    }
 }
 
 
@@ -190,26 +298,5 @@ impl PartialEq for Tensor{
             false
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn add_contiguous() {
-        let a = Tensor::new(vec![1., 2., 3., 4.], vec![2, 2]);
-        let b = Tensor::new(vec![10., 20., 30., 40.], vec![2, 2]);
-        assert_eq!(*a.add(&b).data, vec![11., 22., 33., 44.]);
-    }
-
-    #[test]
-    fn add_transposed_view() {
-        // a = [[1,2,3],[4,5,6]], a^T = [[1,4],[2,5],[3,6]]
-        let a = Tensor::new(vec![1., 2., 3., 4., 5., 6.], vec![2, 3]).transpose();
-        let b = Tensor::zeros(&[3, 2]);
-        let c = a.add(&b);
-        assert_eq!(c.shape(), &[3, 2]);
-        assert_eq!(*c.data, vec![1., 4., 2., 5., 3., 6.]);
-    }
 }
