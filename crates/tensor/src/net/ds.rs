@@ -1,5 +1,7 @@
-use std::range;
+use std::{fmt::{Debug}};
+use rand::{Rng, RngExt};
 
+#[derive(Debug)]
 pub struct Tensor {
     data: Vec<f32>,
     shape: Vec<usize>,
@@ -34,16 +36,22 @@ impl Tensor {
     }
     pub fn zeros(s: &[usize]) -> Self{
         let data: Vec<f32> = vec![0.; Self::numel_of(&s)];
-        let strides: Vec<usize> = Self::_strides(&s);
-        let offset: usize = 0;
-        let shape: Vec<usize> = s.to_vec();
-
-        Self { data, shape, strides, offset }
+        Self::new(data, s.to_vec())
     }
 
 
-    pub fn ones(shape: &[usize]) -> Self{todo!()}
-    pub fn randn(shape: &[usize]) -> Self{todo!()}   // for weight init
+    pub fn ones(s: &[usize]) -> Self{
+        let data: Vec<f32> = vec![1.; Self::numel_of(&s)];
+        Self::new(data, s.to_vec())
+    }
+
+    pub fn randn(shape: &[usize]) -> Self{
+        let mut data: Vec<f32> = vec![0.; Self::numel_of(&shape)];
+        data.fill_with(|| rand::random());
+
+        Self::new(data, shape.to_vec())
+
+    }   // for weight init
 
     
 }
@@ -60,15 +68,6 @@ impl Tensor{
     }            // total element count
     
 
-    pub fn print(&self){
-        print!(
-            "Tnesor{{data: {:?}\nshape: {:?}\nstrides: {:?}\noffest: {}}}\n",
-            self.data,
-            self.shape,
-            self.strides,
-            self.offset
-        )
-    }
     
 }
 
@@ -105,4 +104,17 @@ impl Tensor{
     pub fn matmul(&self, other: &Tensor) -> Self{todo!()}
     pub fn sum(&self) -> Self{todo!()}
     pub fn map(&self, f: impl Fn(f32) -> f32) -> Self{todo!()} // for activations
+}
+
+
+
+impl PartialEq for Tensor{
+    fn eq(&self, other: &Tensor) -> bool{
+        if self.data == other.data && self.shape == other.shape 
+         && self.strides == other.strides && self.offset == other.offset{
+            true
+        }else{
+            false
+        }
+    }
 }
