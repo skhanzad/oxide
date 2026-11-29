@@ -14,8 +14,5 @@ fn construct_new(){
         "Tensor 1 does not equal Tensor 2"
     );
 
-
-    let t3: Tensor = Tensor::randn(&[10, 3]);
-
-    print!("{:?}", t3);
+    
 }

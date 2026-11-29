@@ -1,9 +1,11 @@
 use std::{fmt::{Debug}};
-use rand::{Rng, RngExt};
+use std::rc::Rc;   
+
+use rand;
 
 #[derive(Debug)]
 pub struct Tensor {
-    data: Vec<f32>,
+    data: Rc<Vec<f32>>,
     shape: Vec<usize>,
     strides: Vec<usize>,
     offset: usize
@@ -27,7 +29,7 @@ impl Tensor {
         let offset: usize = 0;
 
         Self{
-            data,
+            data: Rc::new(data),
             shape,
             strides,
             offset
@@ -92,17 +94,88 @@ impl Tensor{
 
 impl Tensor{
     // shape ops
-    pub fn reshape(&self, shape: &[usize]) -> Self{todo!()}
-    pub fn transpose(&self) -> Self{todo!()}
-    
+    pub fn reshape(&self, shape: &[usize]) -> Self {
+        assert_eq!(Self::numel_of(shape), self.numel(), "reshape: element count mismatch");
+        assert!(self.is_contiguous(), "reshape on a non-contiguous view: copy it first");
+        Self {
+            data: Rc::clone(&self.data),
+            shape: shape.to_vec(),
+            strides: Self::_strides(shape),
+            offset: self.offset,
+        }
+    }
+
+    fn is_contiguous(&self) -> bool {
+        self.strides == Self::_strides(&self.shape)
+    }
+
+    pub fn transpose(&self) -> Self {
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape.reverse();
+        strides.reverse();
+        Self { data: Rc::clone(&self.data), shape, strides, offset: self.offset }
+    }
 }
+    
     
 impl Tensor{
     // math
-    pub fn add(&self, other: &Tensor) -> Self{todo!()}
-    pub fn mul(&self, other: &Tensor) -> Self{todo!()} // elementwise
+    pub fn add(&self, other: &Tensor) -> Self{
+        self.zip_with(other, |a, b| a + b)
+    }
+
+    /// Applies `f` elementwise to two same-shaped tensors. Shared by add, mul, etc.
+    fn zip_with(&self, other: &Tensor, f: impl Fn(f32, f32) -> f32) -> Self {
+        assert_eq!(self.shape, other.shape, "shape mismatch: {:?} vs {:?}", self.shape, other.shape);
+        let n = self.numel();
+
+        // Fast path: both contiguous -> straight slice loop the compiler can vectorise.
+        if self.is_contiguous() && other.is_contiguous() {
+            let a = &self.data[self.offset..self.offset + n];
+            let b = &other.data[other.offset..other.offset + n];
+            let out: Vec<f32> = a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
+            return Self::new(out, self.shape.clone());
+        }
+
+        // Strided path: odometer over the index, updating positions incrementally
+        // (one add per step instead of a dot product of idx·strides).
+        let mut out = Vec::with_capacity(n);
+        let ndim = self.shape.len();
+        let mut idx = vec![0usize; ndim];
+        let (mut pa, mut pb) = (self.offset, other.offset);
+
+        for _ in 0..n {
+            out.push(f(self.data[pa], other.data[pb]));
+
+            // advance odometer, last dim fastest
+            let mut d = ndim;
+            while d > 0 {
+                d -= 1;
+                idx[d] += 1;
+                pa += self.strides[d];
+                pb += other.strides[d];
+                if idx[d] < self.shape[d] {
+                    break;
+                }
+                // wrap this dim: undo its full travel and carry into the next one
+                pa -= self.strides[d] * self.shape[d];
+                pb -= other.strides[d] * other.shape[d];
+                idx[d] = 0;
+            }
+        }
+
+        Self::new(out, self.shape.clone())
+    }
+
+    pub fn mul(&self, other: &Tensor) -> Self{
+        self.zip_with(other, |x, y| x  * y)
+    } // elementwise
     pub fn matmul(&self, other: &Tensor) -> Self{todo!()}
-    pub fn sum(&self) -> Self{todo!()}
+    
+    pub fn sum(&self) -> Self{
+        todo!()
+    }
     pub fn map(&self, f: impl Fn(f32) -> f32) -> Self{todo!()} // for activations
 }
 
@@ -116,5 +189,27 @@ impl PartialEq for Tensor{
         }else{
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_contiguous() {
+        let a = Tensor::new(vec![1., 2., 3., 4.], vec![2, 2]);
+        let b = Tensor::new(vec![10., 20., 30., 40.], vec![2, 2]);
+        assert_eq!(*a.add(&b).data, vec![11., 22., 33., 44.]);
+    }
+
+    #[test]
+    fn add_transposed_view() {
+        // a = [[1,2,3],[4,5,6]], a^T = [[1,4],[2,5],[3,6]]
+        let a = Tensor::new(vec![1., 2., 3., 4., 5., 6.], vec![2, 3]).transpose();
+        let b = Tensor::zeros(&[3, 2]);
+        let c = a.add(&b);
+        assert_eq!(c.shape(), &[3, 2]);
+        assert_eq!(*c.data, vec![1., 4., 2., 5., 3., 6.]);
     }
 }
