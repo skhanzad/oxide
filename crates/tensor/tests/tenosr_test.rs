@@ -1,5 +1,5 @@
 
-use tensor::net::ds::{Tensor};
+use tensor::ds::{Tensor};
 
 #[test]
 #[cfg(test)]
