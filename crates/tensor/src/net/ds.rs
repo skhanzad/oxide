@@ -1,21 +1,67 @@
-use std::{fmt::{Debug}};
+use std::fmt::Debug;
+use std::ops::{Add, Mul, Sub};
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use rand;
 
+/// Numeric element types that support tensor arithmetic.
+/// `Send + Sync` lets matmul split work across threads.
+pub trait Element:
+    Copy + Debug + PartialEq + Send + Sync
+    + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+}
+
+macro_rules! impl_element {
+    ($zero:expr, $one:expr => $($t:ty),*) => {
+        $(impl Element for $t {
+            const ZERO: Self = $zero;
+            const ONE: Self = $one;
+        })*
+    };
+}
+impl_element!(0, 1 => i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+impl_element!(0.0, 1.0 => f32, f64);
+
+/// Floating-point elements: what `randn` needs.
+pub trait Float: Element {
+    /// Two independent N(0, 1) samples (Box–Muller produces them in pairs).
+    fn standard_normal_pair() -> (Self, Self);
+}
+
+macro_rules! impl_float {
+    ($($t:ident),*) => {
+        $(impl Float for $t {
+            fn standard_normal_pair() -> (Self, Self) {
+                // 1 - u maps [0,1) to (0,1], so ln never sees 0.
+                let u1: $t = 1.0 - rand::random::<$t>();
+                let u2: $t = rand::random::<$t>();
+                let r = (-2.0 * u1.ln()).sqrt();
+                let theta = 2.0 * std::$t::consts::PI * u2;
+                (r * theta.cos(), r * theta.sin())
+            }
+        })*
+    };
+}
+impl_float!(f32, f64);
+
+/// N-dimensional tensor over element type `T` (f32 unless stated).
+/// Layout and view ops work for any `Copy` type; arithmetic needs `Element`.
 #[derive(Debug)]
-pub struct Tensor {
-    data: Arc<Vec<f32>>,
+pub struct Tensor<T = f32> {
+    data: Arc<Vec<T>>,
     shape: Vec<usize>,
     strides: Vec<usize>,
     offset: usize
 }
 
-impl Tensor {
+impl<T: Copy> Tensor<T> {
     // constructors
-    pub fn new(data: Vec<f32>, shape: Vec<usize>) -> Self{
+    pub fn new(data: Vec<T>, shape: Vec<usize>) -> Self{
         let n: usize = Self::numel_of(&shape);
         assert_eq!(
             data.len(), 
@@ -28,53 +74,48 @@ impl Tensor {
 
         let strides: Vec<usize> = Self::_strides(&shape);
 
-        let offset: usize = 0;
-
         Self{
             data: Arc::new(data),
             shape,
             strides,
-            offset
+            offset: 0
         } 
-    
-    }
-    pub fn zeros(s: &[usize]) -> Self{
-        let data: Vec<f32> = vec![0.; Self::numel_of(&s)];
-        Self::new(data, s.to_vec())
     }
 
+    /// Tensor of `shape` with every element set to `value`.
+    pub fn full(shape: &[usize], value: T) -> Self {
+        Self::new(vec![value; Self::numel_of(shape)], shape.to_vec())
+    }
+}
+
+impl<T: Element> Tensor<T> {
+    pub fn zeros(s: &[usize]) -> Self{
+        Self::full(s, T::ZERO)
+    }
 
     pub fn ones(s: &[usize]) -> Self{
-        let data: Vec<f32> = vec![1.; Self::numel_of(&s)];
-        Self::new(data, s.to_vec())
+        Self::full(s, T::ONE)
     }
+}
 
+impl<T: Float> Tensor<T> {
+    /// Standard normal N(0, 1) samples, for weight init.
     pub fn randn(shape: &[usize]) -> Self{
-        // Standard normal N(0, 1) via Box–Muller: two uniforms -> two normals.
-        let n = Self::numel_of(&shape);
-        let mut data: Vec<f32> = Vec::with_capacity(n);
+        let n = Self::numel_of(shape);
+        let mut data: Vec<T> = Vec::with_capacity(n);
         while data.len() < n {
-            // 1 - u maps [0,1) to (0,1], so ln never sees 0.
-            let u1: f32 = 1.0 - rand::random::<f32>();
-            let u2: f32 = rand::random::<f32>();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = 2.0 * std::f32::consts::PI * u2;
-            data.push(r * theta.cos());
+            let (a, b) = T::standard_normal_pair();
+            data.push(a);
             if data.len() < n {
-                data.push(r * theta.sin());
+                data.push(b);
             }
         }
-
         Self::new(data, shape.to_vec())
-
-    }   // for weight init
-
-    
+    }
 }
 
 
-
-impl Tensor{
+impl<T: Copy> Tensor<T>{
     // info
     pub fn shape(&self) -> &[usize]{
         &self.shape
@@ -84,7 +125,7 @@ impl Tensor{
     }            // total element count
 
     /// Elements in logical (row-major) order, regardless of the underlying layout.
-    pub fn to_vec(&self) -> Vec<f32> {
+    pub fn to_vec(&self) -> Vec<T> {
         let n = self.numel();
         if self.is_contiguous() {
             return self.data[self.offset..self.offset + n].to_vec();
@@ -99,10 +140,10 @@ impl Tensor{
 }
 
 
-impl Tensor{
+impl<T: Copy> Tensor<T>{
     // access
     /// Element at a multi-dimensional index, resolved through offset + idx·strides.
-    pub fn get(&self, idx: &[usize]) -> f32 {
+    pub fn get(&self, idx: &[usize]) -> T {
         assert_eq!(
             idx.len(),
             self.shape.len(),
@@ -131,7 +172,7 @@ impl Tensor{
 }
 
 
-impl Tensor{
+impl<T: Copy> Tensor<T>{
     // shape ops
     pub fn reshape(&self, shape: &[usize]) -> Self {
         assert_eq!(Self::numel_of(shape), self.numel(), "reshape: element count mismatch");
@@ -157,24 +198,8 @@ impl Tensor{
         true
     }
 
-    pub fn transpose(&self) -> Self {
-        let mut shape = self.shape.clone();
-        let mut strides = self.strides.clone();
-        shape.reverse();
-        strides.reverse();
-        Self { data: Arc::clone(&self.data), shape, strides, offset: self.offset }
-    }
-}
-    
-    
-impl Tensor{
-    // math
-    pub fn add(&self, other: &Tensor) -> Self{
-        self.zip_with(other, |a, b| a + b)
-    }
-
     /// Applies `f` elementwise to two same-shaped tensors. Shared by add, mul, etc.
-    fn zip_with(&self, other: &Tensor, f: impl Fn(f32, f32) -> f32) -> Self {
+    pub fn zip_with<U: Copy>(&self, other: &Tensor<T>, f: impl Fn(T, T) -> U) -> Tensor<U> {
         assert_eq!(self.shape, other.shape, "shape mismatch: {:?} vs {:?}", self.shape, other.shape);
         let n = self.numel();
 
@@ -182,8 +207,8 @@ impl Tensor{
         if self.is_contiguous() && other.is_contiguous() {
             let a = &self.data[self.offset..self.offset + n];
             let b = &other.data[other.offset..other.offset + n];
-            let out: Vec<f32> = a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
-            return Self::new(out, self.shape.clone());
+            let out: Vec<U> = a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
+            return Tensor::new(out, self.shape.clone());
         }
 
         // Strided path: odometer over outer dims, plain loop over the last dim.
@@ -195,14 +220,46 @@ impl Tensor{
             |pa, pb| out.push(f(self.data[pa], other.data[pb])),
         );
 
-        Self::new(out, self.shape.clone())
+        Tensor::new(out, self.shape.clone())
     }
 
-    pub fn mul(&self, other: &Tensor) -> Self{
+    /// Applies `f` to every element (activations: relu, exp, etc.).
+    /// Output type may differ, so this also casts: `t.map(|x| x as f64)`.
+    pub fn map<U: Copy>(&self, f: impl Fn(T) -> U) -> Tensor<U>{
+        let out: Vec<U> = if self.is_contiguous() {
+            // Fast path: map straight over the slice, one allocation.
+            let n = self.numel();
+            self.data[self.offset..self.offset + n].iter().map(|&x| f(x)).collect()
+        } else {
+            // View: walk it in logical order.
+            let mut v = Vec::with_capacity(self.numel());
+            self.walk(|p| v.push(f(self.data[p])));
+            v
+        };
+        Tensor::new(out, self.shape.clone())
+    }
+
+    pub fn transpose(&self) -> Self {
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape.reverse();
+        strides.reverse();
+        Self { data: Arc::clone(&self.data), shape, strides, offset: self.offset }
+    }
+}
+    
+    
+impl<T: Element> Tensor<T>{
+    // math
+    pub fn add(&self, other: &Tensor<T>) -> Self{
+        self.zip_with(other, |a, b| a + b)
+    }
+
+    pub fn mul(&self, other: &Tensor<T>) -> Self{
         self.zip_with(other, |x, y| x  * y)
     } // elementwise
     
-    pub fn matmul(&self, other: &Tensor) -> Self{
+    pub fn matmul(&self, other: &Tensor<T>) -> Self{
         // (n x m) x (m x k) = n x k
         assert_eq!(self.shape.len(), 2, "matmul: lhs must be 2-D, got {:?}", self.shape);
         assert_eq!(other.shape.len(), 2, "matmul: rhs must be 2-D, got {:?}", other.shape);
@@ -210,7 +267,7 @@ impl Tensor{
         let (m2, k) = (other.shape[0], other.shape[1]);
         assert_eq!(m, m2, "matmul: inner dims differ: {:?} x {:?}", self.shape, other.shape);
 
-        let mut out = vec![0.0f32; n * k];
+        let mut out = vec![T::ZERO; n * k];
         if n == 0 || k == 0 || m == 0 {
             return Self::new(out, vec![n, k]);
         }
@@ -218,7 +275,7 @@ impl Tensor{
         // B is streamed n times, so make it contiguous once (O(mk)) rather than
         // paying strided, bounds-checked loads in the hot loop (O(nmk)).
         let b_owned;
-        let b: &[f32] = if other.is_contiguous() {
+        let b: &[T] = if other.is_contiguous() {
             &other.data[other.offset..other.offset + m * k]
         } else {
             b_owned = other.to_vec();
@@ -233,7 +290,7 @@ impl Tensor{
         // over p (KC) and j (NC) so the KC x NC tile of B stays in cache while
         // every row of the block reuses it. Inner loop is i-p-j: sequential
         // walks over a row of B and a row of out, which vectorise.
-        let kernel = |i0: usize, out_block: &mut [f32]| {
+        let kernel = |i0: usize, out_block: &mut [T]| {
             let rows = out_block.len() / k;
             for pb in (0..m).step_by(KC) {
                 let pe = (pb + KC).min(m);
@@ -246,7 +303,7 @@ impl Tensor{
                             let a_ip = a[a_off + i * as0 + p * as1];
                             let b_row = &b[p * k + jb..p * k + je];
                             for (o, &bv) in out_row.iter_mut().zip(b_row) {
-                                *o += a_ip * bv;
+                                *o = *o + a_ip * bv;
                             }
                         }
                     }
@@ -272,53 +329,40 @@ impl Tensor{
     pub fn sum(&self) -> Self{
         let n = self.numel();
 
-        let total: f32 = if self.is_contiguous() {
+        let total: T = if self.is_contiguous() {
             // Fast path: 8 independent accumulators so the adds can run in
             // parallel / vectorise (a single float accumulator is a serial chain).
             let s = &self.data[self.offset..self.offset + n];
-            let mut acc = [0.0f32; 8];
+            let mut acc = [T::ZERO; 8];
             let chunks = s.chunks_exact(8);
             let rem = chunks.remainder();
             for c in chunks {
                 for i in 0..8 {
-                    acc[i] += c[i];
+                    acc[i] = acc[i] + c[i];
                 }
             }
-            acc.iter().sum::<f32>() + rem.iter().sum::<f32>()
+            let tail = rem.iter().fold(T::ZERO, |s, &x| s + x);
+            acc.iter().fold(tail, |s, &x| s + x)
         } else {
-            let mut acc = 0.0;
-            self.walk(|p| acc += self.data[p]);
+            let mut acc = T::ZERO;
+            self.walk(|p| acc = acc + self.data[p]);
             acc
         };
 
         Self::new(vec![total], vec![])
     }
-    /// Applies `f` to every element (activations: relu, exp, etc.).
-    pub fn map(&self, f: impl Fn(f32) -> f32) -> Self{
-        let out: Vec<f32> = if self.is_contiguous() {
-            // Fast path: map straight over the slice, one allocation.
-            let n = self.numel();
-            self.data[self.offset..self.offset + n].iter().map(|&x| f(x)).collect()
-        } else {
-            // View: to_vec already gives a fresh contiguous buffer; map it in place.
-            let mut v = self.to_vec();
-            v.iter_mut().for_each(|x| *x = f(*x));
-            v
-        };
-        Self::new(out, self.shape.clone())
-    }
 }
 
 
 
-impl Tensor {
+impl<T: Copy> Tensor<T> {
     // in-place ops (avoid allocating a new output each step, e.g. in training)
 
     /// Gives mutable access to this tensor's elements as one contiguous slice.
     /// A view (offset, transposed, or a window of a bigger buffer) is first
     /// materialised; a buffer shared with other tensors is copied on write,
     /// so those other tensors are never affected.
-    fn data_mut(&mut self) -> &mut [f32] {
+    fn data_mut(&mut self) -> &mut [T] {
         let n = self.numel();
         if !self.is_contiguous() || self.offset != 0 || self.data.len() != n {
             self.data = Arc::new(self.to_vec());
@@ -329,11 +373,11 @@ impl Tensor {
     }
 
     /// Elementwise `self = f(self, other)` in place.
-    fn zip_with_inplace(&mut self, other: &Tensor, f: impl Fn(f32, f32) -> f32) {
+    pub fn zip_with_inplace(&mut self, other: &Tensor<T>, f: impl Fn(T, T) -> T) {
         assert_eq!(self.shape, other.shape, "shape mismatch: {:?} vs {:?}", self.shape, other.shape);
         let n = other.numel();
         let b_owned;
-        let b: &[f32] = if other.is_contiguous() {
+        let b: &[T] = if other.is_contiguous() {
             &other.data[other.offset..other.offset + n]
         } else {
             b_owned = other.to_vec();
@@ -344,25 +388,28 @@ impl Tensor {
         }
     }
 
-    pub fn add_assign(&mut self, other: &Tensor) {
-        self.zip_with_inplace(other, |a, b| a + b)
-    }
-
-    pub fn mul_assign(&mut self, other: &Tensor) {
-        self.zip_with_inplace(other, |a, b| a * b)
-    }
-
     /// Applies `f` to every element in place.
-    pub fn map_inplace(&mut self, f: impl Fn(f32) -> f32) {
+    pub fn map_inplace(&mut self, f: impl Fn(T) -> T) {
         self.data_mut().iter_mut().for_each(|x| *x = f(*x));
     }
 }
 
 
-impl PartialEq for Tensor{
+impl<T: Element> Tensor<T> {
+    pub fn add_assign(&mut self, other: &Tensor<T>) {
+        self.zip_with_inplace(other, |a, b| a + b)
+    }
+
+    pub fn mul_assign(&mut self, other: &Tensor<T>) {
+        self.zip_with_inplace(other, |a, b| a * b)
+    }
+}
+
+
+impl<T: Copy + PartialEq> PartialEq for Tensor<T>{
     /// Logical equality: same shape and same elements in row-major order,
     /// regardless of memory layout (views compare equal to their copies).
-    fn eq(&self, other: &Tensor) -> bool{
+    fn eq(&self, other: &Tensor<T>) -> bool{
         if self.shape != other.shape {
             return false;
         }
@@ -384,14 +431,14 @@ impl PartialEq for Tensor{
 }
 
 
-/// matmul tiling: rows per parallel task, and p / j tile sizes (B tile = KC*NC floats).
+/// matmul tiling: rows per parallel task, and p / j tile sizes (B tile = KC*NC elements).
 const MR: usize = 8;
 const KC: usize = 256;
 const NC: usize = 256;
 /// Below this many multiply-adds, matmul runs single-threaded.
 const PAR_THRESHOLD: usize = 64 * 64 * 64;
 
-impl Tensor {
+impl<T> Tensor<T> {
     /// Calls `f(pos)` with the buffer position of every element, row-major.
     fn walk(&self, mut f: impl FnMut(usize)) {
         walk2(&self.shape, (self.offset, &self.strides), (self.offset, &self.strides), |p, _| f(p));

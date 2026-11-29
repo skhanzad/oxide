@@ -123,3 +123,25 @@ fn inplace_ops_copy_on_write() {
     assert_eq!(t.to_vec(), vec![0., 8., 3., 15.]);
     assert_eq!(a.to_vec(), vec![1., 2., 3., 4.]);
 }
+
+#[test]
+fn generic_element_types() {
+    // integers: exact arithmetic
+    let a: Tensor<i32> = Tensor::new(vec![1, 2, 3, 4, 5, 6], vec![2, 3]);
+    let b: Tensor<i32> = Tensor::new(vec![7, 8, 9, 10, 11, 12], vec![3, 2]);
+    assert_eq!(a.matmul(&b).to_vec(), vec![58, 64, 139, 154]);
+    assert_eq!(a.transpose().sum().to_vec(), vec![21]);
+    assert_eq!(Tensor::<u8>::ones(&[2, 2]).add(&Tensor::ones(&[2, 2])).to_vec(), vec![2; 4]);
+
+    // f64 + randn
+    let r = Tensor::<f64>::randn(&[1000]);
+    let mean = r.sum().to_vec()[0] / 1000.0;
+    assert!(mean.abs() < 0.2, "mean {mean}");
+
+    // map changes element type (cast / predicate)
+    let f: Tensor<f64> = a.map(|x| x as f64 * 0.5);
+    assert_eq!(f.to_vec(), vec![0.5, 1.0, 1.5, 2.0, 2.5, 3.0]);
+    let mask: Tensor<bool> = a.transpose().map(|x| x % 2 == 0);
+    assert_eq!(mask.to_vec(), vec![false, true, true, false, false, true]);
+    assert_eq!(mask.shape(), &[3, 2]);
+}
