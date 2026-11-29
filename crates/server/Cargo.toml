@@ -1,0 +1,10 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inference.workspace = true
+tokenizer.workspace = true
+vectordb.workspace = true
