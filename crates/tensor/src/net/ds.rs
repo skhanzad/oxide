@@ -103,7 +103,22 @@ impl Tensor{
 
 impl Tensor{
     // access
-    pub fn get(&self, idx: &[usize]) -> f32 {todo!()}// uses strides to find the offset
+    /// Element at a multi-dimensional index, resolved through offset + idx·strides.
+    pub fn get(&self, idx: &[usize]) -> f32 {
+        assert_eq!(
+            idx.len(),
+            self.shape.len(),
+            "get: index {:?} has wrong rank for shape {:?}",
+            idx,
+            self.shape
+        );
+        let mut p = self.offset;
+        for (d, (&i, &n)) in idx.iter().zip(&self.shape).enumerate() {
+            assert!(i < n, "get: index {:?} out of bounds for shape {:?} (dim {})", idx, self.shape, d);
+            p += i * self.strides[d];
+        }
+        self.data[p]
+    }
     
     fn numel_of(shape: &[usize]) -> usize{
         shape.iter().product()
@@ -132,8 +147,17 @@ impl Tensor{
         }
     }
 
+    /// Row-major contiguity check without allocating. Size-1 dims are ignored
+    /// since their stride never affects addressing.
     fn is_contiguous(&self) -> bool {
-        self.strides == Self::_strides(&self.shape)
+        let mut expected = 1;
+        for (&s, &d) in self.strides.iter().zip(&self.shape).rev() {
+            if d != 1 && s != expected {
+                return false;
+            }
+            expected *= d;
+        }
+        true
     }
 
     pub fn transpose(&self) -> Self {
@@ -245,7 +269,18 @@ impl Tensor{
 
         let total: f32 = if self.is_contiguous() {
             // Fast path: one flat slice.
-            self.data[self.offset..self.offset + n].iter().sum()
+            // Fast path: 8 independent accumulators so the adds can run in
+            // parallel / vectorise (a single float accumulator is a serial chain).
+            let s = &self.data[self.offset..self.offset + n];
+            let mut acc = [0.0f32; 8];
+            let chunks = s.chunks_exact(8);
+            let rem = chunks.remainder();
+            for c in chunks {
+                for i in 0..8 {
+                    acc[i] += c[i];
+                }
+            }
+            acc.iter().sum::<f32>() + rem.iter().sum::<f32>()
         } else {
             // Strided path: same odometer as zip_with, one input.
             let ndim = self.shape.len();
