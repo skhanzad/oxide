@@ -6,10 +6,58 @@ use rayon::prelude::*;
 
 use rand;
 
+#[cfg(feature = "cuda")]
+use crate::cuda::{BinOp, CudaBuf, CudaDevice};
+#[cfg(feature = "cuda")]
+pub use crate::cuda::DeviceElement;
+
+/// Without the `cuda` feature, no GPU requirements are placed on elements.
+#[cfg(not(feature = "cuda"))]
+pub trait DeviceElement {}
+#[cfg(not(feature = "cuda"))]
+impl<T> DeviceElement for T {}
+
+/// Where a tensor's data lives. Chosen by the user via `Tensor::to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    Cpu,
+    /// GPU by ordinal (0 = first GPU). Needs the `cuda` feature.
+    Cuda(usize),
+}
+
+impl Device {
+    /// `Cuda(0)` if the crate was built with `cuda` and a GPU is visible, else `Cpu`.
+    pub fn cuda_if_available() -> Device {
+        #[cfg(feature = "cuda")]
+        if CudaDevice::count() > 0 {
+            return Device::Cuda(0);
+        }
+        Device::Cpu
+    }
+}
+
+/// The backing buffer. Views share it through the `Arc`.
+#[derive(Debug)]
+enum Storage<T> {
+    Cpu(Arc<Vec<T>>),
+    #[cfg(feature = "cuda")]
+    Cuda(Arc<CudaBuf<T>>),
+}
+
+impl<T> Clone for Storage<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Storage::Cpu(d) => Storage::Cpu(Arc::clone(d)),
+            #[cfg(feature = "cuda")]
+            Storage::Cuda(b) => Storage::Cuda(Arc::clone(b)),
+        }
+    }
+}
+
 /// Numeric element types that support tensor arithmetic.
 /// `Send + Sync` lets matmul split work across threads.
 pub trait Element:
-    Copy + Debug + PartialEq + Send + Sync
+    Copy + Debug + PartialEq + Send + Sync + DeviceElement
     + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self>
 {
     const ZERO: Self;
@@ -53,7 +101,7 @@ impl_float!(f32, f64);
 /// Layout and view ops work for any `Copy` type; arithmetic needs `Element`.
 #[derive(Debug)]
 pub struct Tensor<T = f32> {
-    data: Arc<Vec<T>>,
+    storage: Storage<T>,
     shape: Vec<usize>,
     strides: Vec<usize>,
     offset: usize
@@ -75,7 +123,7 @@ impl<T: Copy> Tensor<T> {
         let strides: Vec<usize> = Self::_strides(&shape);
 
         Self{
-            data: Arc::new(data),
+            storage: Storage::Cpu(Arc::new(data)),
             shape,
             strides,
             offset: 0
@@ -126,12 +174,16 @@ impl<T: Copy> Tensor<T>{
 
     /// Elements in logical (row-major) order, regardless of the underlying layout.
     pub fn to_vec(&self) -> Vec<T> {
+        #[cfg(feature = "cuda")]
+        if let Storage::Cuda(b) = &self.storage {
+            return (b.gather)(b, &self.shape, &self.strides, self.offset);
+        }
         let n = self.numel();
         if self.is_contiguous() {
-            return self.data[self.offset..self.offset + n].to_vec();
+            return self.cpu()[self.offset..self.offset + n].to_vec();
         }
         let mut out = Vec::with_capacity(n);
-        self.walk(|p| out.push(self.data[p]));
+        self.walk(|p| out.push(self.cpu()[p]));
         out
     }
     
@@ -140,10 +192,136 @@ impl<T: Copy> Tensor<T>{
 }
 
 
+impl<T: Copy> Tensor<T> {
+    // device
+
+    /// Which device this tensor's data lives on.
+    pub fn device(&self) -> Device {
+        match &self.storage {
+            Storage::Cpu(_) => Device::Cpu,
+            #[cfg(feature = "cuda")]
+            Storage::Cuda(b) => Device::Cuda(b.dev.ordinal),
+        }
+    }
+
+    pub fn is_cuda(&self) -> bool {
+        self.device() != Device::Cpu
+    }
+
+    /// Copies the tensor to the CPU (no-op clone of the view if already there).
+    pub fn to_cpu(&self) -> Self {
+        match &self.storage {
+            Storage::Cpu(_) => self.view_clone(),
+            #[cfg(feature = "cuda")]
+            Storage::Cuda(_) => Self::new(self.to_vec(), self.shape.clone()),
+        }
+    }
+
+    /// Cheap clone: shares the buffer.
+    fn view_clone(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            offset: self.offset,
+        }
+    }
+
+    /// The CPU buffer. Panics with a helpful message for GPU tensors, used by
+    /// ops (closures like `map`) that only have a CPU implementation.
+    fn cpu(&self) -> &Arc<Vec<T>> {
+        match &self.storage {
+            Storage::Cpu(d) => d,
+            #[cfg(feature = "cuda")]
+            Storage::Cuda(_) => panic!(
+                "this op only runs on the CPU, but the tensor is on {:?}; call .to_cpu() first",
+                self.device()
+            ),
+        }
+    }
+
+    fn assert_same_device(&self, other: &Tensor<T>, op: &str) {
+        assert_eq!(
+            self.device(), other.device(),
+            "{op}: tensors are on different devices ({:?} vs {:?})",
+            self.device(), other.device()
+        );
+    }
+}
+
+impl<T: Element> Tensor<T> {
+    /// Moves the tensor to `device`. Returns a shared view if it is already there.
+    /// `Tensor::randn(&[512, 512]).to(Device::Cuda(0))`
+    pub fn to(&self, device: Device) -> Self {
+        if self.device() == device {
+            return self.view_clone();
+        }
+        match device {
+            Device::Cpu => self.to_cpu(),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(i) => {
+                let dev = CudaDevice::get(i);
+                let host = self.to_vec(); // contiguous, from CPU or another GPU
+                Self::from_cuda(dev.upload(&host), dev, self.shape.clone())
+            }
+            #[cfg(not(feature = "cuda"))]
+            Device::Cuda(_) => panic!(
+                "Device::Cuda requested, but the tensor crate was built without the `cuda` feature"
+            ),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn from_cuda(slice: cudarc::driver::CudaSlice<T>, dev: Arc<CudaDevice>, shape: Vec<usize>) -> Self {
+        // Remembers how to bring this buffer back to the host, so that
+        // `to_vec` works without needing GPU bounds on `T: Copy`.
+        fn gather<T: Element>(b: &CudaBuf<T>, shape: &[usize], strides: &[usize], offset: usize) -> Vec<T> {
+            let n: usize = shape.iter().product();
+            let mut v = b.dev.download(&b.dev.contiguous(&b.slice, shape, strides, offset));
+            v.truncate(n);
+            v
+        }
+        let strides = Self::_strides(&shape);
+        Self {
+            storage: Storage::Cuda(Arc::new(CudaBuf { slice, dev, gather: gather::<T> })),
+            shape,
+            strides,
+            offset: 0,
+        }
+    }
+
+    /// Runs `f` on a contiguous GPU buffer holding this tensor's elements,
+    /// copying the view into one first if needed.
+    #[cfg(feature = "cuda")]
+    fn with_cuda<R>(&self, f: impl FnOnce(&Arc<CudaDevice>, &cudarc::driver::CudaSlice<T>) -> R) -> R {
+        let Storage::Cuda(b) = &self.storage else { unreachable!() };
+        if self.is_contiguous() && self.offset == 0 && b.slice.len() == self.numel() {
+            f(&b.dev, &b.slice)
+        } else {
+            f(&b.dev, &b.dev.contiguous(&b.slice, &self.shape, &self.strides, self.offset))
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_binary(&self, other: &Tensor<T>, op: BinOp) -> Self {
+        assert_eq!(self.shape, other.shape, "shape mismatch: {:?} vs {:?}", self.shape, other.shape);
+        let n = self.numel();
+        self.with_cuda(|dev, a| {
+            other.with_cuda(|_, b| Self::from_cuda(dev.binary(a, b, n, op), dev.clone(), self.shape.clone()))
+        })
+    }
+}
+
+
 impl<T: Copy> Tensor<T>{
     // access
     /// Element at a multi-dimensional index, resolved through offset + idx·strides.
     pub fn get(&self, idx: &[usize]) -> T {
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            // Fine for debugging; slow in loops (one GPU round trip per call).
+            return self.to_cpu().get(idx);
+        }
         assert_eq!(
             idx.len(),
             self.shape.len(),
@@ -156,7 +334,7 @@ impl<T: Copy> Tensor<T>{
             assert!(i < n, "get: index {:?} out of bounds for shape {:?} (dim {})", idx, self.shape, d);
             p += i * self.strides[d];
         }
-        self.data[p]
+        self.cpu()[p]
     }
     fn numel_of(shape: &[usize]) -> usize{
         shape.iter().product()
@@ -178,7 +356,7 @@ impl<T: Copy> Tensor<T>{
         assert_eq!(Self::numel_of(shape), self.numel(), "reshape: element count mismatch");
         assert!(self.is_contiguous(), "reshape on a non-contiguous view: copy it first");
         Self {
-            data: Arc::clone(&self.data),
+            storage: self.storage.clone(),
             shape: shape.to_vec(),
             strides: Self::_strides(shape),
             offset: self.offset,
@@ -205,8 +383,8 @@ impl<T: Copy> Tensor<T>{
 
         // Fast path: both contiguous -> straight slice loop the compiler can vectorise.
         if self.is_contiguous() && other.is_contiguous() {
-            let a = &self.data[self.offset..self.offset + n];
-            let b = &other.data[other.offset..other.offset + n];
+            let a = &self.cpu()[self.offset..self.offset + n];
+            let b = &other.cpu()[other.offset..other.offset + n];
             let out: Vec<U> = a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
             return Tensor::new(out, self.shape.clone());
         }
@@ -217,7 +395,7 @@ impl<T: Copy> Tensor<T>{
             &self.shape,
             (self.offset, &self.strides),
             (other.offset, &other.strides),
-            |pa, pb| out.push(f(self.data[pa], other.data[pb])),
+            |pa, pb| out.push(f(self.cpu()[pa], other.cpu()[pb])),
         );
 
         Tensor::new(out, self.shape.clone())
@@ -229,11 +407,11 @@ impl<T: Copy> Tensor<T>{
         let out: Vec<U> = if self.is_contiguous() {
             // Fast path: map straight over the slice, one allocation.
             let n = self.numel();
-            self.data[self.offset..self.offset + n].iter().map(|&x| f(x)).collect()
+            self.cpu()[self.offset..self.offset + n].iter().map(|&x| f(x)).collect()
         } else {
             // View: walk it in logical order.
             let mut v = Vec::with_capacity(self.numel());
-            self.walk(|p| v.push(f(self.data[p])));
+            self.walk(|p| v.push(f(self.cpu()[p])));
             v
         };
         Tensor::new(out, self.shape.clone())
@@ -244,7 +422,7 @@ impl<T: Copy> Tensor<T>{
         let mut strides = self.strides.clone();
         shape.reverse();
         strides.reverse();
-        Self { data: Arc::clone(&self.data), shape, strides, offset: self.offset }
+        Self { storage: self.storage.clone(), shape, strides, offset: self.offset }
     }
 }
     
@@ -252,20 +430,53 @@ impl<T: Copy> Tensor<T>{
 impl<T: Element> Tensor<T>{
     // math
     pub fn add(&self, other: &Tensor<T>) -> Self{
+        self.assert_same_device(other, "add");
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            return self.cuda_binary(other, BinOp::Add);
+        }
         self.zip_with(other, |a, b| a + b)
     }
 
+    pub fn sub(&self, other: &Tensor<T>) -> Self{
+        self.assert_same_device(other, "sub");
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            return self.cuda_binary(other, BinOp::Sub);
+        }
+        self.zip_with(other, |a, b| a - b)
+    }
+
     pub fn mul(&self, other: &Tensor<T>) -> Self{
+        self.assert_same_device(other, "mul");
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            return self.cuda_binary(other, BinOp::Mul);
+        }
         self.zip_with(other, |x, y| x  * y)
     } // elementwise
-    
+
     pub fn matmul(&self, other: &Tensor<T>) -> Self{
+        self.assert_same_device(other, "matmul");
         // (n x m) x (m x k) = n x k
         assert_eq!(self.shape.len(), 2, "matmul: lhs must be 2-D, got {:?}", self.shape);
         assert_eq!(other.shape.len(), 2, "matmul: rhs must be 2-D, got {:?}", other.shape);
         let (n, m) = (self.shape[0], self.shape[1]);
         let (m2, k) = (other.shape[0], other.shape[1]);
         assert_eq!(m, m2, "matmul: inner dims differ: {:?} x {:?}", self.shape, other.shape);
+
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            return self.with_cuda(|dev, a| {
+                other.with_cuda(|_, b| {
+                    let mut c = dev.alloc::<T>(n * k);
+                    if n > 0 && k > 0 && m > 0 {
+                        T::gemm(dev, a, b, &mut c, n, m, k);
+                    }
+                    Self::from_cuda(c, dev.clone(), vec![n, k])
+                })
+            });
+        }
 
         let mut out = vec![T::ZERO; n * k];
         if n == 0 || k == 0 || m == 0 {
@@ -276,14 +487,14 @@ impl<T: Element> Tensor<T>{
         // paying strided, bounds-checked loads in the hot loop (O(nmk)).
         let b_owned;
         let b: &[T] = if other.is_contiguous() {
-            &other.data[other.offset..other.offset + m * k]
+            &other.cpu()[other.offset..other.offset + m * k]
         } else {
             b_owned = other.to_vec();
             &b_owned
         };
 
         let (as0, as1) = (self.strides[0], self.strides[1]);
-        let a = &self.data[..];
+        let a = &self.cpu()[..];
         let a_off = self.offset;
 
         // Computes a block of output rows starting at row `i0`. Loops are tiled
@@ -329,10 +540,15 @@ impl<T: Element> Tensor<T>{
     pub fn sum(&self) -> Self{
         let n = self.numel();
 
+        #[cfg(feature = "cuda")]
+        if self.is_cuda() {
+            return self.with_cuda(|dev, x| Self::from_cuda(dev.sum(x, n), dev.clone(), vec![]));
+        }
+
         let total: T = if self.is_contiguous() {
             // Fast path: 8 independent accumulators so the adds can run in
             // parallel / vectorise (a single float accumulator is a serial chain).
-            let s = &self.data[self.offset..self.offset + n];
+            let s = &self.cpu()[self.offset..self.offset + n];
             let mut acc = [T::ZERO; 8];
             let chunks = s.chunks_exact(8);
             let rem = chunks.remainder();
@@ -345,7 +561,7 @@ impl<T: Element> Tensor<T>{
             acc.iter().fold(tail, |s, &x| s + x)
         } else {
             let mut acc = T::ZERO;
-            self.walk(|p| acc = acc + self.data[p]);
+            self.walk(|p| acc = acc + self.cpu()[p]);
             acc
         };
 
@@ -364,12 +580,14 @@ impl<T: Copy> Tensor<T> {
     /// so those other tensors are never affected.
     fn data_mut(&mut self) -> &mut [T] {
         let n = self.numel();
-        if !self.is_contiguous() || self.offset != 0 || self.data.len() != n {
-            self.data = Arc::new(self.to_vec());
+        if !self.is_contiguous() || self.offset != 0 || self.cpu().len() != n {
+            self.storage = Storage::Cpu(Arc::new(self.to_vec()));
             self.strides = Self::_strides(&self.shape);
             self.offset = 0;
         }
-        Arc::make_mut(&mut self.data).as_mut_slice()
+        #[allow(irrefutable_let_patterns)]
+        let Storage::Cpu(data) = &mut self.storage else { unreachable!() };
+        Arc::make_mut(data).as_mut_slice()
     }
 
     /// Elementwise `self = f(self, other)` in place.
@@ -378,7 +596,7 @@ impl<T: Copy> Tensor<T> {
         let n = other.numel();
         let b_owned;
         let b: &[T] = if other.is_contiguous() {
-            &other.data[other.offset..other.offset + n]
+            &other.cpu()[other.offset..other.offset + n]
         } else {
             b_owned = other.to_vec();
             &b_owned
@@ -396,11 +614,20 @@ impl<T: Copy> Tensor<T> {
 
 
 impl<T: Element> Tensor<T> {
+    // On the GPU these allocate a fresh output and swap it in.
     pub fn add_assign(&mut self, other: &Tensor<T>) {
+        if self.is_cuda() || other.is_cuda() {
+            *self = self.add(other);
+            return;
+        }
         self.zip_with_inplace(other, |a, b| a + b)
     }
 
     pub fn mul_assign(&mut self, other: &Tensor<T>) {
+        if self.is_cuda() || other.is_cuda() {
+            *self = self.mul(other);
+            return;
+        }
         self.zip_with_inplace(other, |a, b| a * b)
     }
 }
@@ -414,7 +641,12 @@ impl<T: Copy + PartialEq> PartialEq for Tensor<T>{
             return false;
         }
         // Same buffer, same view: skip the element walk.
-        if Arc::ptr_eq(&self.data, &other.data)
+        // Different devices (or GPU tensors): compare host copies.
+        #[allow(irrefutable_let_patterns)]
+        let (Storage::Cpu(a), Storage::Cpu(b)) = (&self.storage, &other.storage) else {
+            return self.to_vec() == other.to_vec();
+        };
+        if Arc::ptr_eq(a, b)
             && self.offset == other.offset
             && self.strides == other.strides
         {
@@ -422,8 +654,8 @@ impl<T: Copy + PartialEq> PartialEq for Tensor<T>{
         }
         if self.is_contiguous() && other.is_contiguous() {
             let n = self.numel();
-            return self.data[self.offset..self.offset + n]
-                == other.data[other.offset..other.offset + n];
+            return self.cpu()[self.offset..self.offset + n]
+                == other.cpu()[other.offset..other.offset + n];
         }
         self.to_vec() == other.to_vec()
     }
