@@ -1,11 +1,13 @@
 use std::{fmt::{Debug}};
-use std::rc::Rc;   
+use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use rand;
 
 #[derive(Debug)]
 pub struct Tensor {
-    data: Rc<Vec<f32>>,
+    data: Arc<Vec<f32>>,
     shape: Vec<usize>,
     strides: Vec<usize>,
     offset: usize
@@ -29,7 +31,7 @@ impl Tensor {
         let offset: usize = 0;
 
         Self{
-            data: Rc::new(data),
+            data: Arc::new(data),
             shape,
             strides,
             offset
@@ -87,24 +89,8 @@ impl Tensor{
         if self.is_contiguous() {
             return self.data[self.offset..self.offset + n].to_vec();
         }
-        let ndim = self.shape.len();
-        let mut idx = vec![0usize; ndim];
-        let mut p = self.offset;
         let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(self.data[p]);
-            let mut d = ndim;
-            while d > 0 {
-                d -= 1;
-                idx[d] += 1;
-                p += self.strides[d];
-                if idx[d] < self.shape[d] {
-                    break;
-                }
-                p -= self.strides[d] * self.shape[d];
-                idx[d] = 0;
-            }
-        }
+        self.walk(|p| out.push(self.data[p]));
         out
     }
     
@@ -151,7 +137,7 @@ impl Tensor{
         assert_eq!(Self::numel_of(shape), self.numel(), "reshape: element count mismatch");
         assert!(self.is_contiguous(), "reshape on a non-contiguous view: copy it first");
         Self {
-            data: Rc::clone(&self.data),
+            data: Arc::clone(&self.data),
             shape: shape.to_vec(),
             strides: Self::_strides(shape),
             offset: self.offset,
@@ -176,7 +162,7 @@ impl Tensor{
         let mut strides = self.strides.clone();
         shape.reverse();
         strides.reverse();
-        Self { data: Rc::clone(&self.data), shape, strides, offset: self.offset }
+        Self { data: Arc::clone(&self.data), shape, strides, offset: self.offset }
     }
 }
     
@@ -200,32 +186,14 @@ impl Tensor{
             return Self::new(out, self.shape.clone());
         }
 
-        // Strided path: odometer over the index, updating positions incrementally
-        // (one add per step instead of a dot product of idx·strides).
+        // Strided path: odometer over outer dims, plain loop over the last dim.
         let mut out = Vec::with_capacity(n);
-        let ndim = self.shape.len();
-        let mut idx = vec![0usize; ndim];
-        let (mut pa, mut pb) = (self.offset, other.offset);
-
-        for _ in 0..n {
-            out.push(f(self.data[pa], other.data[pb]));
-
-            // advance odometer, last dim fastest
-            let mut d = ndim;
-            while d > 0 {
-                d -= 1;
-                idx[d] += 1;
-                pa += self.strides[d];
-                pb += other.strides[d];
-                if idx[d] < self.shape[d] {
-                    break;
-                }
-                // wrap this dim: undo its full travel and carry into the next one
-                pa -= self.strides[d] * self.shape[d];
-                pb -= other.strides[d] * other.shape[d];
-                idx[d] = 0;
-            }
-        }
+        walk2(
+            &self.shape,
+            (self.offset, &self.strides),
+            (other.offset, &other.strides),
+            |pa, pb| out.push(f(self.data[pa], other.data[pb])),
+        );
 
         Self::new(out, self.shape.clone())
     }
@@ -242,32 +210,58 @@ impl Tensor{
         let (m2, k) = (other.shape[0], other.shape[1]);
         assert_eq!(m, m2, "matmul: inner dims differ: {:?} x {:?}", self.shape, other.shape);
 
-        let (as0, as1) = (self.strides[0], self.strides[1]);
-        let (bs0, bs1) = (other.strides[0], other.strides[1]);
-        let a = &self.data;
-        let b = &other.data;
-
         let mut out = vec![0.0f32; n * k];
+        if n == 0 || k == 0 || m == 0 {
+            return Self::new(out, vec![n, k]);
+        }
 
-        // i-p-j loop order: the inner loop walks a row of B and a row of out,
-        // both sequential in memory, instead of striding down B's columns.
-        for i in 0..n {
-            let out_row = &mut out[i * k..(i + 1) * k];
-            for p in 0..m {
-                let a_ip = a[self.offset + i * as0 + p * as1];
-                let b_base = other.offset + p * bs0;
-                if bs1 == 1 {
-                    // B's row is contiguous: slice loop, vectorises.
-                    let b_row = &b[b_base..b_base + k];
-                    for (o, &bv) in out_row.iter_mut().zip(b_row) {
-                        *o += a_ip * bv;
-                    }
-                } else {
-                    // B is a view (e.g. transposed): step by its stride.
-                    for (j, o) in out_row.iter_mut().enumerate() {
-                        *o += a_ip * b[b_base + j * bs1];
+        // B is streamed n times, so make it contiguous once (O(mk)) rather than
+        // paying strided, bounds-checked loads in the hot loop (O(nmk)).
+        let b_owned;
+        let b: &[f32] = if other.is_contiguous() {
+            &other.data[other.offset..other.offset + m * k]
+        } else {
+            b_owned = other.to_vec();
+            &b_owned
+        };
+
+        let (as0, as1) = (self.strides[0], self.strides[1]);
+        let a = &self.data[..];
+        let a_off = self.offset;
+
+        // Computes a block of output rows starting at row `i0`. Loops are tiled
+        // over p (KC) and j (NC) so the KC x NC tile of B stays in cache while
+        // every row of the block reuses it. Inner loop is i-p-j: sequential
+        // walks over a row of B and a row of out, which vectorise.
+        let kernel = |i0: usize, out_block: &mut [f32]| {
+            let rows = out_block.len() / k;
+            for pb in (0..m).step_by(KC) {
+                let pe = (pb + KC).min(m);
+                for jb in (0..k).step_by(NC) {
+                    let je = (jb + NC).min(k);
+                    for r in 0..rows {
+                        let i = i0 + r;
+                        let out_row = &mut out_block[r * k + jb..r * k + je];
+                        for p in pb..pe {
+                            let a_ip = a[a_off + i * as0 + p * as1];
+                            let b_row = &b[p * k + jb..p * k + je];
+                            for (o, &bv) in out_row.iter_mut().zip(b_row) {
+                                *o += a_ip * bv;
+                            }
+                        }
                     }
                 }
+            }
+        };
+
+        // Threads only pay off once there is real work; tiny matmuls stay serial.
+        if n * m * k >= PAR_THRESHOLD {
+            out.par_chunks_mut(MR * k)
+                .enumerate()
+                .for_each(|(blk, chunk)| kernel(blk * MR, chunk));
+        } else {
+            for (blk, chunk) in out.chunks_mut(MR * k).enumerate() {
+                kernel(blk * MR, chunk);
             }
         }
 
@@ -279,7 +273,6 @@ impl Tensor{
         let n = self.numel();
 
         let total: f32 = if self.is_contiguous() {
-            // Fast path: one flat slice.
             // Fast path: 8 independent accumulators so the adds can run in
             // parallel / vectorise (a single float accumulator is a serial chain).
             let s = &self.data[self.offset..self.offset + n];
@@ -293,25 +286,8 @@ impl Tensor{
             }
             acc.iter().sum::<f32>() + rem.iter().sum::<f32>()
         } else {
-            // Strided path: same odometer as zip_with, one input.
-            let ndim = self.shape.len();
-            let mut idx = vec![0usize; ndim];
-            let mut p = self.offset;
             let mut acc = 0.0;
-            for _ in 0..n {
-                acc += self.data[p];
-                let mut d = ndim;
-                while d > 0 {
-                    d -= 1;
-                    idx[d] += 1;
-                    p += self.strides[d];
-                    if idx[d] < self.shape[d] {
-                        break;
-                    }
-                    p -= self.strides[d] * self.shape[d];
-                    idx[d] = 0;
-                }
-            }
+            self.walk(|p| acc += self.data[p]);
             acc
         };
 
@@ -335,6 +311,54 @@ impl Tensor{
 
 
 
+impl Tensor {
+    // in-place ops (avoid allocating a new output each step, e.g. in training)
+
+    /// Gives mutable access to this tensor's elements as one contiguous slice.
+    /// A view (offset, transposed, or a window of a bigger buffer) is first
+    /// materialised; a buffer shared with other tensors is copied on write,
+    /// so those other tensors are never affected.
+    fn data_mut(&mut self) -> &mut [f32] {
+        let n = self.numel();
+        if !self.is_contiguous() || self.offset != 0 || self.data.len() != n {
+            self.data = Arc::new(self.to_vec());
+            self.strides = Self::_strides(&self.shape);
+            self.offset = 0;
+        }
+        Arc::make_mut(&mut self.data).as_mut_slice()
+    }
+
+    /// Elementwise `self = f(self, other)` in place.
+    fn zip_with_inplace(&mut self, other: &Tensor, f: impl Fn(f32, f32) -> f32) {
+        assert_eq!(self.shape, other.shape, "shape mismatch: {:?} vs {:?}", self.shape, other.shape);
+        let n = other.numel();
+        let b_owned;
+        let b: &[f32] = if other.is_contiguous() {
+            &other.data[other.offset..other.offset + n]
+        } else {
+            b_owned = other.to_vec();
+            &b_owned
+        };
+        for (x, &y) in self.data_mut().iter_mut().zip(b) {
+            *x = f(*x, y);
+        }
+    }
+
+    pub fn add_assign(&mut self, other: &Tensor) {
+        self.zip_with_inplace(other, |a, b| a + b)
+    }
+
+    pub fn mul_assign(&mut self, other: &Tensor) {
+        self.zip_with_inplace(other, |a, b| a * b)
+    }
+
+    /// Applies `f` to every element in place.
+    pub fn map_inplace(&mut self, f: impl Fn(f32) -> f32) {
+        self.data_mut().iter_mut().for_each(|x| *x = f(*x));
+    }
+}
+
+
 impl PartialEq for Tensor{
     /// Logical equality: same shape and same elements in row-major order,
     /// regardless of memory layout (views compare equal to their copies).
@@ -343,7 +367,7 @@ impl PartialEq for Tensor{
             return false;
         }
         // Same buffer, same view: skip the element walk.
-        if Rc::ptr_eq(&self.data, &other.data)
+        if Arc::ptr_eq(&self.data, &other.data)
             && self.offset == other.offset
             && self.strides == other.strides
         {
@@ -357,4 +381,68 @@ impl PartialEq for Tensor{
         self.to_vec() == other.to_vec()
     }
 
+}
+
+
+/// matmul tiling: rows per parallel task, and p / j tile sizes (B tile = KC*NC floats).
+const MR: usize = 8;
+const KC: usize = 256;
+const NC: usize = 256;
+/// Below this many multiply-adds, matmul runs single-threaded.
+const PAR_THRESHOLD: usize = 64 * 64 * 64;
+
+impl Tensor {
+    /// Calls `f(pos)` with the buffer position of every element, row-major.
+    fn walk(&self, mut f: impl FnMut(usize)) {
+        walk2(&self.shape, (self.offset, &self.strides), (self.offset, &self.strides), |p, _| f(p));
+    }
+}
+
+/// Calls `f(pa, pb)` for every logical element of `shape` in row-major order,
+/// where `pa` / `pb` are the buffer positions under two strided layouts.
+/// Outer dims advance with an odometer; the last dim is a plain inner loop,
+/// so the carry logic runs once per row instead of once per element.
+fn walk2(
+    shape: &[usize],
+    (oa, sa): (usize, &[usize]),
+    (ob, sb): (usize, &[usize]),
+    mut f: impl FnMut(usize, usize),
+) {
+    let ndim = shape.len();
+    if ndim == 0 {
+        f(oa, ob); // 0-d scalar: one element
+        return;
+    }
+    if shape.contains(&0) {
+        return;
+    }
+    let outer = ndim - 1;
+    let (len, ia, ib) = (shape[outer], sa[outer], sb[outer]);
+    let mut idx = vec![0usize; outer];
+    let (mut pa, mut pb) = (oa, ob);
+    loop {
+        let (mut qa, mut qb) = (pa, pb);
+        for _ in 0..len {
+            f(qa, qb);
+            qa += ia;
+            qb += ib;
+        }
+        // advance odometer over the outer dims, carrying on wrap
+        let mut d = outer;
+        loop {
+            if d == 0 {
+                return;
+            }
+            d -= 1;
+            idx[d] += 1;
+            pa += sa[d];
+            pb += sb[d];
+            if idx[d] < shape[d] {
+                break;
+            }
+            pa -= sa[d] * shape[d];
+            pb -= sb[d] * shape[d];
+            idx[d] = 0;
+        }
+    }
 }

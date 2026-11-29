@@ -59,3 +59,67 @@ fn map_contiguous_and_view() {
     assert_eq!(t.shape(), &[3, 2]);
     assert_eq!(t.to_vec(), vec![0., 4., 2., 0., 0., 6.]);
 }
+
+fn naive_matmul(a: &[f32], b: &[f32], n: usize, m: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * k];
+    for i in 0..n {
+        for j in 0..k {
+            let mut s = 0.0;
+            for p in 0..m {
+                s += a[i * m + p] * b[p * k + j];
+            }
+            out[i * k + j] = s;
+        }
+    }
+    out
+}
+
+#[test]
+fn matmul_large_parallel_and_tiled() {
+    // Sizes cross the tile (256) and row-block (8) boundaries and the parallel threshold.
+    let (n, m, k) = (77, 300, 270);
+    let a = Tensor::randn(&[n, m]);
+    let b = Tensor::randn(&[m, k]);
+    let want = naive_matmul(&a.to_vec(), &b.to_vec(), n, m, k);
+    let got = a.matmul(&b).to_vec();
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 1e-3, "{g} vs {w}");
+    }
+    // Transposed B goes through the copy-to-contiguous path.
+    let bt = Tensor::new(b.transpose().to_vec(), vec![k, m]).transpose();
+    let got_t = a.matmul(&bt).to_vec();
+    for (g, w) in got_t.iter().zip(&want) {
+        assert!((g - w).abs() < 1e-3, "{g} vs {w}");
+    }
+}
+
+#[test]
+fn strided_walk_3d() {
+    // 3-D tensor reversed by transpose: element [i][j][l] of t = a[l][j][i]
+    let a = Tensor::new((0..24).map(|x| x as f32).collect(), vec![2, 3, 4]);
+    let t = a.transpose();
+    assert_eq!(t.shape(), &[4, 3, 2]);
+    let v = t.to_vec();
+    for i in 0..4 { for j in 0..3 { for l in 0..2 {
+        assert_eq!(v[i * 6 + j * 2 + l], a.get(&[l, j, i]));
+        assert_eq!(t.get(&[i, j, l]), a.get(&[l, j, i]));
+    }}}
+    assert_eq!(t.sum().to_vec(), vec![276.]);
+    assert_eq!(t.add(&t).to_vec(), v.iter().map(|x| 2. * x).collect::<Vec<_>>());
+}
+
+#[test]
+fn inplace_ops_copy_on_write() {
+    let a = Tensor::new(vec![1., 2., 3., 4.], vec![2, 2]);
+    let mut b = a.reshape(&[2, 2]); // shares a's buffer
+    b.add_assign(&Tensor::ones(&[2, 2]));
+    assert_eq!(b.to_vec(), vec![2., 3., 4., 5.]);
+    assert_eq!(a.to_vec(), vec![1., 2., 3., 4.]); // untouched
+
+    let mut t = a.transpose(); // view -> materialised on write
+    t.mul_assign(&a.transpose());
+    assert_eq!(t.to_vec(), vec![1., 9., 4., 16.]);
+    t.map_inplace(|x| x - 1.);
+    assert_eq!(t.to_vec(), vec![0., 8., 3., 15.]);
+    assert_eq!(a.to_vec(), vec![1., 2., 3., 4.]);
+}
